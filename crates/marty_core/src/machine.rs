@@ -76,7 +76,7 @@ use crate::{
         pic::PicStringState,
         pit::PitDisplayState,
         ppi::{PpiDisplayState, PpiStringState},
-        serial::SerialPortDisplayState,
+        serial::{SerialBridgeEvent, SerialPortDisplayState},
     },
     keys::MartyKey,
     machine_config::{get_machine_descriptor, MachineConfiguration, MachineDescriptor},
@@ -1605,7 +1605,12 @@ impl Machine {
 
         // Update serial port, if present
         if let Some(spc) = self.cpu.bus_mut().serial_mut() {
-            spc.update();
+            for event in spc.update() {
+                device_events.push(match event {
+                    SerialBridgeEvent::Lost(port_id) => DeviceEvent::SerialPortBridgeLost(port_id),
+                    SerialBridgeEvent::Reconnected(port_id) => DeviceEvent::SerialPortBridgeReconnected(port_id),
+                });
+            }
         }
 
         if self.machine_type == MachineType::Ibm5160 {

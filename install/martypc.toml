@@ -614,12 +614,28 @@ debug_keyboard = false
 # # port name, or the 'default' configuration will be used.
 # host_port_name = "COM11"
 
+# On macOS and Linux, the host port name may also be the path of a device that
+# the OS does not enumerate as serial hardware, such as a pseudo-terminal. This
+# is how you connect a guest serial port to a host program without any serial
+# hardware - run util/serial_pty_macos.sh to create a virtual null-modem cable.
+# MartyPC takes the '-emulator' end below; you use the other one, /tmp/martypc-com1.
+# Never open MartyPC's end yourself: two readers on one pty split the incoming
+# bytes between them, and the guest ends up seeing little or nothing.
+# Start order does not matter. The path is a symlink pointing at a different
+# device on every socat run, and the bridge reconnects itself when it moves.
+[[emulator.serial_bridge.connection]]
+guest_port = 0
+host_port_name = "/tmp/martypc-com1-emulator"
+
 # Define one or more port definitions. The name should match the enumerated
 # port name by the OS. "default" will apply to all other ports if no name is
 # matched.
 [[emulator.serial_bridge.port]]
 host_port_name = "default"
-# Specify the baud rate at which to open the host port.
+# Specify the baud rate at which to open the host port. A value of 0 leaves the
+# host baud rate unset, which is required for a pseudo-terminal - it has no baud
+# rate to set, and will refuse the attempt. This does not change the speed the
+# guest sees: the emulated UART's divisor latch paces the bridge either way.
 baud_rate = 9600
 # Specify the stop bits to use. Valid values are 1 or 2.
 stop_bits = 1
@@ -638,6 +654,15 @@ flow_control = "None"
 # data_bits = 7
 # parity = "None"
 # flow_control = "None"
+
+# The port configuration for the pseudo-terminal connection shown above.
+[[emulator.serial_bridge.port]]
+host_port_name = "/tmp/martypc-com1-emulator"
+baud_rate = 0
+stop_bits = 1
+data_bits = 8
+parity = "None"
+flow_control = "None"
 
 # ----------------------------------------------------------------------------
 # Benchmarking (not yet implemented - configs are placeholder)

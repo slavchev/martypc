@@ -346,6 +346,21 @@ pub fn process_update(emu: &mut Emulator, dm: &mut EFrameDisplayManager, tm: &mu
                                 .duration(Some(SHORT_NOTIFICATION_TIME));
                         }
                     }
+                    DeviceEvent::SerialPortBridgeLost(port_id) => {
+                        emuc.gui
+                            .toasts()
+                            .error(format!(
+                                "COM{} lost its host port connection. Reconnecting...",
+                                port_id + 1
+                            ))
+                            .duration(Some(NORMAL_NOTIFICATION_TIME));
+                    }
+                    DeviceEvent::SerialPortBridgeReconnected(port_id) => {
+                        emuc.gui
+                            .toasts()
+                            .info(format!("COM{} host port reconnected.", port_id + 1))
+                            .duration(Some(SHORT_NOTIFICATION_TIME));
+                    }
                     _ => {}
                 }
             }

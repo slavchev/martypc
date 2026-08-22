@@ -241,6 +241,10 @@ pub enum DeviceEvent {
     DramRefreshUpdate(u16, u16, u32, bool),
     DramRefreshEnable(bool),
     TurboToggled(bool),
+    /// A serial port lost its bridge to a host port. Carries the guest port index (0 = COM1).
+    SerialPortBridgeLost(usize),
+    /// A serial port got its bridge back.
+    SerialPortBridgeReconnected(usize),
 }
 
 pub trait MemoryMappedDevice {

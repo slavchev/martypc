@@ -586,7 +586,7 @@ impl EmulatorBuilder {
         // Enumerate the host's serial ports if the feature is enabled
         #[cfg(feature = "use_serialport")]
         let serial_ports = {
-            let ports = serialport::available_ports().unwrap_or_else(|e| {
+            let mut ports = serialport::available_ports().unwrap_or_else(|e| {
                 log::warn!("Didn't find any serial ports: {:?}", e);
                 Vec::new()
             });
@@ -594,6 +594,39 @@ impl EmulatorBuilder {
             for port in &ports {
                 log::debug!("Found serial port: {:?}", port);
             }
+
+            // Port enumeration only reports devices the OS registers as serial hardware. On unix-like
+            // hosts a virtual port can be an arbitrary device path instead - a pseudo-terminal created
+            // by socat, for example - which will never be enumerated. Add any such path named by the
+            // serial bridge configuration so the rest of the frontend can treat it like any other port.
+            if let Some(serial_bridge) = &config.emulator.serial_bridge {
+                let named_ports = serial_bridge
+                    .connection
+                    .iter()
+                    .map(|connection| &connection.host_port_name)
+                    .chain(serial_bridge.port.iter().map(|port| &port.host_port_name));
+
+                for port_name in named_ports {
+                    if port_name == "default" || ports.iter().any(|p| p.port_name == *port_name) {
+                        continue;
+                    }
+                    // Only accept a name that looks like a device path. This never matches a
+                    // Windows port name such as 'COM11', so those keep their existing behavior.
+                    // Deliberately not an existence check: a socat pty may not be up yet, and the
+                    // bridge retries until it appears rather than requiring a particular start
+                    // order.
+                    if !std::path::Path::new(port_name).is_absolute() {
+                        continue;
+                    }
+
+                    log::debug!("Adding unenumerated host serial port: {}", port_name);
+                    ports.push(serialport::SerialPortInfo {
+                        port_name: port_name.clone(),
+                        port_type: serialport::SerialPortType::Unknown,
+                    });
+                }
+            }
+
             ports
         };
 

@@ -243,6 +243,20 @@ impl IoDevice for SerialPortController {
     }
 }
 
+/// How many calls to `update()` between attempts to reopen a lost bridge, and between checks that
+/// a held bridge still points at the device it was opened on. `update()` runs once per frame, so
+/// this is roughly two seconds.
+#[cfg(feature = "serial")]
+const BRIDGE_RETRY_TICKS: u32 = 120;
+
+/// A change in a serial port's bridge to a host port. Surfaced so the frontend can tell the user
+/// the connection dropped instead of leaving them to wonder where their bytes went.
+#[derive(Copy, Clone, Debug)]
+pub enum SerialBridgeEvent {
+    Lost(usize),
+    Reconnected(usize),
+}
+
 #[derive(Debug)]
 pub enum StopBits {
     One,
@@ -322,6 +336,21 @@ pub struct SerialPort {
     bridge_port: Option<Box<dyn serialport::SerialPort>>,
     #[cfg(feature = "serial")]
     bridge_buf: Vec<u8>,
+    /// The host port name we were asked to bridge to. Kept even while disconnected - it is what
+    /// lets us reconnect, since the name survives a socat restart even though the device behind
+    /// it does not.
+    #[cfg(feature = "serial")]
+    bridge_port_name: Option<String>,
+    /// Device id of the host port at the time we opened it. If the path starts resolving to a
+    /// different device, the port we hold is an orphan and has to be reopened.
+    #[cfg(feature = "serial")]
+    bridge_dev_id: Option<u64>,
+    /// Frames since we last tried to reopen a lost bridge.
+    #[cfg(feature = "serial")]
+    bridge_retry_ticks: u32,
+    /// Set once per outage so we complain about a failed reconnect only the first time.
+    #[cfg(feature = "serial")]
+    bridge_retry_logged: bool,
 }
 
 impl Default for SerialPort {
@@ -366,6 +395,14 @@ impl Default for SerialPort {
             bridge_port: None,
             #[cfg(feature = "serial")]
             bridge_buf: vec![0; 1000],
+            #[cfg(feature = "serial")]
+            bridge_port_name: None,
+            #[cfg(feature = "serial")]
+            bridge_dev_id: None,
+            #[cfg(feature = "serial")]
+            bridge_retry_ticks: 0,
+            #[cfg(feature = "serial")]
+            bridge_retry_logged: false,
         }
     }
 }
@@ -880,14 +917,34 @@ impl SerialPort {
 
         let dtr_on_open = false;
 
-        let port_result = serialport::new(port_name.clone(), bridge_cfg.baud_rate)
-            .timeout(Duration::from_millis(1))
-            .dtr_on_open(dtr_on_open)
-            .stop_bits(stop_bits)
-            .data_bits(data_bits)
-            .parity(parity)
-            .flow_control(flow_control)
-            .open();
+        let open_with_baud_rate = |baud_rate: u32| {
+            serialport::new(port_name.clone(), baud_rate)
+                .timeout(Duration::from_millis(1))
+                .dtr_on_open(dtr_on_open)
+                .stop_bits(stop_bits)
+                .data_bits(data_bits)
+                .parity(parity)
+                .flow_control(flow_control)
+                .open()
+        };
+
+        // A pseudo-terminal has no baud rate to set, and rejects the attempt to set one. Retry
+        // without it, which is how the serialport crate opens its own pty pairs. This costs us
+        // nothing on a real port: the guest's divisor latch is what paces the bridge either way.
+        let port_result = open_with_baud_rate(bridge_cfg.baud_rate).or_else(|e| {
+            log::warn!(
+                "Failed to open host port {} at {} baud: {}. Retrying with the host baud rate unset (pseudo-terminal?).",
+                port_name,
+                bridge_cfg.baud_rate,
+                e
+            );
+            open_with_baud_rate(0)
+        });
+
+        // Remember the name even if the open fails - a host port that is not there yet is exactly
+        // the case the reconnect timer exists to handle.
+        self.bridge_port_name = Some(port_name.clone());
+        self.bridge_port_id = Some(port_id);
 
         match port_result {
             Ok(mut bridge_port) => {
@@ -899,15 +956,51 @@ impl SerialPort {
                 }
 
                 self.bridge_port = Some(bridge_port);
-                self.bridge_port_id = Some(port_id);
+                self.bridge_dev_id = Self::host_port_dev_id(&port_name);
+                self.bridge_retry_logged = false;
                 self.set_modem_status_connected();
                 Ok(true)
             }
             Err(e) => {
-                log::error!("Error opening host port: {}", e);
+                // Debug, not error: this runs on every reconnect attempt while a host port is
+                // away. Callers report the failure at whatever volume suits them - the config
+                // path logs an error, the GUI raises a toast, the retry loop complains once.
+                log::debug!("Error opening host port {}: {}", port_name, e);
                 anyhow::bail!("Error opening host port: {}", e)
             }
         }
+    }
+
+    /// Identify the device a host port path currently resolves to. A pty handed out by socat is
+    /// reached through a symlink, and a socat restart silently re-points that symlink at a brand
+    /// new device - leaving us holding an orphan that accepts nothing and delivers nothing.
+    /// Comparing this against the value captured at open time is what catches that.
+    #[cfg(feature = "serial")]
+    fn host_port_dev_id(port_name: &str) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(port_name).ok().map(|meta| meta.rdev())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = port_name;
+            None
+        }
+    }
+
+    /// Give up on the current host port, but keep the name so we can reconnect to it. The guest
+    /// must see the line go down: leaving CTS/DSR asserted would tell the DOS driver a dead port
+    /// is ready and let it block forever waiting on a handshake that cannot come.
+    #[cfg(feature = "serial")]
+    fn drop_bridge_port(&mut self) {
+        self.bridge_port = None;
+        self.bridge_dev_id = None;
+        self.bridge_retry_ticks = 0;
+        self.tx_queue.clear();
+        self.modem_status_reg &= !(MODEM_STATUS_CTS | MODEM_STATUS_DSR);
+        self.modem_status_reg |= MODEM_STATUS_DCTS | MODEM_STATUS_DDSR;
+        self.raise_interrupt_type(INTERRUPT_MODEM_STATUS);
     }
 
     pub fn get_display_state(&mut self, _clean: bool) -> SerialPortDisplayState {
@@ -917,6 +1010,30 @@ impl SerialPort {
             "Display Name:",
             SyntaxToken::StateString(self.name.clone().to_string(), false, 0),
         );
+        #[cfg(feature = "serial")]
+        {
+            state.insert(
+                "Bridge Port:",
+                SyntaxToken::StateString(
+                    self.bridge_port_name.clone().unwrap_or_else(|| "None".to_string()),
+                    false,
+                    0,
+                ),
+            );
+            state.insert(
+                "Bridge Status:",
+                SyntaxToken::StateString(
+                    match (&self.bridge_port_name, &self.bridge_port) {
+                        (None, _) => "Not bridged",
+                        (Some(_), Some(_)) => "Connected",
+                        (Some(_), None) => "Reconnecting",
+                    }
+                    .to_string(),
+                    false,
+                    0,
+                ),
+            );
+        }
         state.insert(
             "Line Status Register:",
             SyntaxToken::StateString(format!("{:08b}", self.line_status_reg), false, 0),
@@ -1145,9 +1262,43 @@ impl SerialPortController {
 
     /// The update function is called per-frame, instead of within the emulation loop.
     /// This allows bridging realtime events with virtual device.
-    pub fn update(&mut self) {
+    ///
+    /// Returns any bridge connection changes, so the frontend can tell the user about them.
+    pub fn update(&mut self) -> Vec<SerialBridgeEvent> {
+        #[allow(unused_mut)]
+        let mut events = Vec::new();
+
         #[cfg(feature = "serial")]
-        for port in &mut self.port {
+        for (port_id, port) in self.port.iter_mut().enumerate() {
+            // A bridge we are still holding may have been quietly invalidated - see
+            // host_port_dev_id(). Check before using it, otherwise a port that only ever receives
+            // would never notice, because an orphaned pty keeps reporting an empty receive buffer
+            // rather than an error.
+            if port.bridge_port.is_some() {
+                port.bridge_retry_ticks = port.bridge_retry_ticks.saturating_add(1);
+                if port.bridge_retry_ticks >= BRIDGE_RETRY_TICKS {
+                    port.bridge_retry_ticks = 0;
+                    let current = port
+                        .bridge_port_name
+                        .as_deref()
+                        .and_then(SerialPort::host_port_dev_id);
+
+                    if current != port.bridge_dev_id {
+                        log::warn!(
+                            "{}: host port {} now resolves to a different device. Reconnecting.",
+                            port.name,
+                            port.bridge_port_name.as_deref().unwrap_or("?")
+                        );
+                        port.drop_bridge_port();
+                        events.push(SerialBridgeEvent::Lost(port_id));
+                    }
+                }
+            }
+
+            // Set by the io below when the host port turns out to be gone. We cannot drop the
+            // bridge while it is still mutably borrowed, so act on it once the borrow ends.
+            let mut bridge_lost = false;
+
             if let Some(bridge_port) = &mut port.bridge_port {
                 // Set state of DTR and RTS
                 let new_dtr = port.modem_control_reg & MODEM_CONTROL_DTR != 0;
@@ -1182,7 +1333,13 @@ impl SerialPortController {
                         Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
                             log::error!("Timeout writing bytes: {:?}", tx1);
                         }
-                        Err(e) => log::error!("Error writing byte: {:?}", e),
+                        Err(e) => {
+                            // The far end is gone - a pty whose master has closed fails writes
+                            // with EIO. Historically this was logged and ignored, which made the
+                            // guest's output vanish with nothing to show for it.
+                            log::error!("Error writing to host port: {:?}. Dropping bridge.", e);
+                            bridge_lost = true;
+                        }
                     }
 
                     port.tx_queue.clear();
@@ -1211,10 +1368,51 @@ impl SerialPortController {
                         }
                     }
                     Err(e) => {
-                        log::error!("Error querying serial device receive buffer: {}", e);
+                        log::error!("Error querying host port receive buffer: {}. Dropping bridge.", e);
+                        bridge_lost = true;
+                    }
+                }
+            }
+
+            if bridge_lost {
+                port.drop_bridge_port();
+                events.push(SerialBridgeEvent::Lost(port_id));
+            }
+
+            // Try to get a lost bridge back. The host port name outlives the device behind it, so
+            // reopening by name picks up whatever socat is offering now. This is also what lets
+            // MartyPC be started before socat exists at all.
+            if port.bridge_port.is_none() {
+                if let Some(port_name) = port.bridge_port_name.clone() {
+                    port.bridge_retry_ticks = port.bridge_retry_ticks.saturating_add(1);
+                    if port.bridge_retry_ticks >= BRIDGE_RETRY_TICKS {
+                        port.bridge_retry_ticks = 0;
+                        let port_id_hint = port.bridge_port_id.unwrap_or(port_id);
+
+                        match port.bridge_port(port_name.clone(), port_id_hint) {
+                            Ok(_) => {
+                                log::info!("{}: reconnected host port {}", port.name, port_name);
+                                events.push(SerialBridgeEvent::Reconnected(port_id));
+                            }
+                            Err(e) => {
+                                // Once per outage - this retries forever, and a host port that is
+                                // simply not plugged in yet is not worth a log line every 2s.
+                                if !port.bridge_retry_logged {
+                                    port.bridge_retry_logged = true;
+                                    log::warn!(
+                                        "{}: host port {} unavailable ({}). Retrying quietly.",
+                                        port.name,
+                                        port_name,
+                                        e
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+
+        events
     }
 }
